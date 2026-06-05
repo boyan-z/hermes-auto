@@ -5,7 +5,6 @@ import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
-import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageButton
@@ -19,6 +18,9 @@ import java.util.Locale
 /**
  * Phone-side UI for Hermes Auto.
  * Supports text input AND voice input (SpeechRecognizer).
+ *
+ * Session continuity: conversations persist for 60s of inactivity,
+ * then auto-reset. Use the "New conversation" button to reset manually.
  */
 class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
@@ -31,9 +33,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var apiClient: HermesApiClient
     private lateinit var tvStatus: TextView
     private lateinit var tvResponse: TextView
+    private lateinit var tvSession: TextView
     private lateinit var etInput: EditText
     private lateinit var btnSend: Button
     private lateinit var btnVoice: ImageButton
+    private lateinit var btnNewChat: Button
     private var ttsReady = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -45,14 +49,17 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         tvStatus = findViewById(R.id.tvStatus)
         tvResponse = findViewById(R.id.tvResponse)
+        tvSession = findViewById(R.id.tvSession)
         etInput = findViewById(R.id.etInput)
         btnSend = findViewById(R.id.btnSend)
         btnVoice = findViewById(R.id.btnVoice)
+        btnNewChat = findViewById(R.id.btnNewChat)
 
         btnSend.setOnClickListener { sendText() }
         btnVoice.setOnClickListener { startVoiceInput() }
+        btnNewChat.setOnClickListener { resetConversation() }
 
-        // Handle incoming voice commands via intent
+        updateSessionStatus()
         handleIncomingIntent(intent)
     }
 
@@ -69,6 +76,19 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    private fun resetConversation() {
+        apiClient.resetSession()
+        tvResponse.text = ""
+        tvStatus.text = "New conversation started"
+        Toast.makeText(this, "Conversation reset", Toast.LENGTH_SHORT).show()
+        updateSessionStatus()
+    }
+
+    private fun updateSessionStatus() {
+        val seconds = apiClient.secondsSinceLastInteraction()
+        tvSession.text = if (seconds < 0L) "No history" else "Last: ${seconds}s ago"
+    }
+
     private fun startVoiceInput() {
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -82,7 +102,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQUEST_SPEECH && resultCode == RESULT_OK) {
             val results = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
@@ -113,6 +133,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     btnSend.isEnabled = true
                     btnVoice.isEnabled = true
                     etInput.setText("")
+                    updateSessionStatus()
                     speak(response)
                 }
             } catch (e: Exception) {
@@ -121,6 +142,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     tvStatus.text = "Error: ${e.message}"
                     btnSend.isEnabled = true
                     btnVoice.isEnabled = true
+                    updateSessionStatus()
                 }
             }
         }
@@ -146,10 +168,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     fun speak(text: String) {
         if (!ttsReady) return
-        // Split long responses for TTS
         val utteranceId = System.currentTimeMillis().toString()
         if (text.length > 4000) {
-            // For very long responses, queue multiple utterances
             val chunks = text.chunked(2000)
             for ((i, chunk) in chunks.withIndex()) {
                 tts.speak(chunk, TextToSpeech.QUEUE_ADD, null, "${utteranceId}_$i")

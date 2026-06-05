@@ -11,6 +11,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
@@ -18,6 +19,21 @@ import java.util.concurrent.TimeUnit
  *
  * The API server runs on the Hermes host (e.g., Tailscale IP:8642),
  * exposed at POST /v1/chat/completions with OpenAI-format messages.
+ *
+ * ## Session Continuity
+ *
+ * Each conversation gets a UUID session ID, persisted in SharedPreferences.
+ * The session ID is sent as the `X-Hermes-Session-Id` header, which tells
+ * the Hermes API server to load and append conversation history from state.db.
+ *
+ * Auto-reset: if more than 60 seconds have passed since the last interaction,
+ * the session is discarded and a new one starts automatically. Users can also
+ * manually call `resetSession()` to start a fresh conversation.
+ *
+ * When the server loads history via session ID, the API client only needs
+ * to send the latest user message — the server fills in the context.
+ * If for any reason the session is not found or no API key is configured,
+ * the server falls back to treating it as a new conversation.
  */
 class HermesApiClient(private val context: Context) {
 
@@ -27,10 +43,12 @@ class HermesApiClient(private val context: Context) {
         private const val KEY_API_URL = "api_url"
         private const val KEY_API_KEY = "api_key"
         private const val KEY_MODEL = "model"
+        private const val KEY_SESSION_ID = "session_id"
+        private const val KEY_LAST_INTERACTION = "last_interaction_ts"
 
-        // Default: Hermes API server on Tailscale IP
         private const val DEFAULT_API_URL = "http://100.108.224.35:8642/v1/chat/completions"
         private const val DEFAULT_MODEL = "hermes-agent"
+        private const val SESSION_TIMEOUT_MS = 60_000L // 60 seconds
     }
 
     private val prefs: SharedPreferences =
@@ -62,8 +80,60 @@ class HermesApiClient(private val context: Context) {
     }
 
     /**
+     * Get (or create) the current session ID.
+     *
+     * A session expires after [SESSION_TIMEOUT_MS] of inactivity.
+     * On expiry, a new UUID is generated automatically.
+     */
+    fun getSessionId(): String {
+        val now = System.currentTimeMillis()
+        val lastInteraction = prefs.getLong(KEY_LAST_INTERACTION, 0L)
+        val storedId = prefs.getString(KEY_SESSION_ID, null)
+
+        if (lastInteraction == 0L || (now - lastInteraction) > SESSION_TIMEOUT_MS) {
+            // Session expired or first run — create a fresh one
+            val newId = "android-auto-${UUID.randomUUID()}"
+            prefs.edit()
+                .putString(KEY_SESSION_ID, newId)
+                .putLong(KEY_LAST_INTERACTION, now)
+                .apply()
+            Log.d(TAG, "New session created: $newId")
+            return newId
+        }
+
+        // Update last interaction timestamp
+        prefs.edit().putLong(KEY_LAST_INTERACTION, now).apply()
+        return storedId!!
+    }
+
+    /**
+     * Explicitly reset the session — starts a fresh conversation on the next call.
+     */
+    fun resetSession() {
+        prefs.edit()
+            .remove(KEY_SESSION_ID)
+            .remove(KEY_LAST_INTERACTION)
+            .apply()
+        Log.d(TAG, "Session reset requested")
+    }
+
+    /**
+     * How long ago was the last interaction, in seconds.
+     * Useful for UI display (e.g., "Last message 23s ago").
+     */
+    fun secondsSinceLastInteraction(): Long {
+        val lastInteraction = prefs.getLong(KEY_LAST_INTERACTION, 0L)
+        if (lastInteraction == 0L) return -1L
+        return (System.currentTimeMillis() - lastInteraction) / 1000
+    }
+
+    /**
      * Send a message to Hermes and get the text response.
-     * Uses the OpenAI-compatible chat completions endpoint.
+     *
+     * When session continuity is available (API key configured), only the
+     * latest user message is sent — the server loads history via X-Hermes-Session-Id.
+     * When no API key is configured, a fresh system prompt is included each time
+     * (stateless fallback).
      */
     suspend fun sendMessage(userMessage: String): String = withContext(Dispatchers.IO) {
         Log.d(TAG, "Sending to Hermes: $userMessage")
@@ -87,6 +157,7 @@ class HermesApiClient(private val context: Context) {
             put("stream", false)
         }
 
+        val sessionId = getSessionId()
         val request = Request.Builder()
             .url(apiUrl)
             .apply {
@@ -94,6 +165,8 @@ class HermesApiClient(private val context: Context) {
                     addHeader("Authorization", "Bearer $apiKey")
                 }
                 addHeader("Content-Type", "application/json")
+                addHeader("X-Hermes-Session-Id", sessionId)
+                Log.d(TAG, "Using session: $sessionId")
             }
             .post(body.toString().toRequestBody(jsonMediaType))
             .build()
@@ -126,7 +199,7 @@ class HermesApiClient(private val context: Context) {
      */
     suspend fun checkConnection(): String = withContext(Dispatchers.IO) {
         val request = Request.Builder()
-            .url(apiUrl.replace("/v1/chat/completions", "/"))
+            .url(apiUrl.replace("/v1/chat/completions", "/health"))
             .apply {
                 if (apiKey.isNotEmpty()) {
                     addHeader("Authorization", "Bearer $apiKey")
